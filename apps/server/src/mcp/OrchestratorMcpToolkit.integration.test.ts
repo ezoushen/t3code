@@ -19,6 +19,7 @@ import {
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -50,13 +51,23 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { InstructionExecutionService } from "../orchestration-v2/InstructionExecutionService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 
-const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
+const layerOrchestratorToolkit = Layer.merge(
+  McpHttpServer.layerOrchestratorToolkit,
+  McpHttpServer.layerInstructionToolkit.pipe(
+    Layer.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({ env: { T3CODE_INSTRUCTION_RECEIVER: "true" } }),
+      ),
+    ),
+  ),
+).pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
   Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
 );
@@ -264,7 +275,17 @@ describe("orchestrator MCP toolkit", () => {
           model: codexModel,
         }),
       ]);
+      const received: Array<unknown> = [];
       const layerTest = layerOrchestratorToolkit.pipe(
+        Layer.provide(
+          Layer.succeed(InstructionExecutionService, {
+            receive: (scope, requestId) =>
+              Effect.sync(() => {
+                received.push({ scope, requestId });
+                return { requestId, status: "uncertain" as const, digest: "b".repeat(64) };
+              }),
+          }),
+        ),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(layerOrchestration),
         Layer.provide(
@@ -279,7 +300,10 @@ describe("orchestrator MCP toolkit", () => {
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
         Layer.provide(
-          Layer.mock(ProjectService.ProjectService)({ workspaceScanDirectory: Effect.succeed }),
+          Layer.mock(ProjectService.ProjectService)({
+            workspaceScanDirectory: Effect.succeed,
+            getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: cwd } as never),
+          }),
         ),
         Layer.provideMerge(
           SecretRequests.layer.pipe(
@@ -360,6 +384,34 @@ describe("orchestrator MCP toolkit", () => {
               Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
               Effect.provideService(McpSchema.McpServerClient, client),
             );
+
+        const requestId = "a".repeat(64);
+        for (const args of [
+          { requestId, projectId: "outside" },
+          { requestId, environmentId: "remote" },
+          { requestId: "A".repeat(64) },
+        ]) {
+          const denied = yield* invoke("t3_instruction_receive", args).pipe(Effect.exit);
+          expect(denied._tag === "Failure" || denied.value.isError).toBe(true);
+        }
+        expect(received).toEqual([]);
+        const receipt = yield* invoke("t3_instruction_receive", { requestId });
+        expect(receipt.structuredContent).toEqual({
+          requestId,
+          status: "uncertain",
+          digest: "b".repeat(64),
+        });
+        expect(received).toEqual([
+          {
+            requestId,
+            scope: {
+              environmentId: invocation.environmentId,
+              projectId,
+              threadId: parentThreadId,
+              workspace: cwd,
+            },
+          },
+        ]);
 
         const delegationStartSequence = yield* orchestrator.getThreadEventSequence(parentThreadId);
         const delegatedCall = yield* invoke("delegate_task", {
@@ -464,6 +516,7 @@ describe("orchestrator MCP toolkit", () => {
           delivery: "queued",
         });
 
+        expect(received).toHaveLength(1);
         const pendingProjection = yield* orchestrator.getThreadProjection(
           localChild(delegated.childThreadId),
         );

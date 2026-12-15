@@ -67,6 +67,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ServerConfig from "../config.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { InstructionExecutionService } from "../orchestration-v2/InstructionExecutionService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
@@ -5329,6 +5330,40 @@ describe("OrchestratorMcpService thread lookup", () => {
         ),
       ),
     );
+  it.effect("rejects outside clients and inactive runs before consulting the signed receiver", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const caller: McpInvocationScope = {
+        ...client,
+        client: undefined,
+        thread: {
+          threadId: launched.id,
+          providerSessionId: "session",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      };
+      yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        for (const scope of [client, caller]) {
+          const error = yield* mcp
+            .receiveInstruction(scope, { requestId: "a".repeat(64) })
+            .pipe(Effect.flip);
+          assert.equal(
+            error.code,
+            scope === client ? "thread_credential_required" : "parent_not_active",
+          );
+        }
+      }).pipe(
+        Effect.provide([
+          service([launched], sent, {
+            getThreadRecords: () => Effect.succeed({ thread: launched, runs: [] } as never),
+          }),
+          Layer.mock(InstructionExecutionService)({}),
+        ]),
+      );
+    }),
+  );
+
   const failuresFor = (shells: ReadonlyArray<OrchestrationV2ThreadShell>) =>
     Effect.gen(function* () {
       const sent = yield* Ref.make(0);
@@ -5425,6 +5460,47 @@ describe("OrchestratorMcpService thread lookup", () => {
               ),
           }),
         ),
+      );
+    }),
+  );
+
+  it.effect("keeps a forwarded instruction ID as agent text for queue and steer", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const text = JSON.stringify({ tool: "t3_instruction_receive", requestId: "a".repeat(64) });
+      const messages: Array<ThreadManagementService.ThreadManagementSendInput> = [];
+      yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        for (const mode of ["queue", "steer"] as const) {
+          yield* mcp.sendToThread(client, { threadId: launched.id, message: text, mode });
+        }
+      }).pipe(
+        Effect.provide(
+          service([launched], sent, {
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(launched)),
+            sendToThread: (input) => {
+              messages.push(input);
+              return Effect.succeed({
+                run: { id: RunId.make("run:sent"), status: "running" },
+                delivery: "started",
+              } as never);
+            },
+          }),
+        ),
+      );
+      assert.deepEqual(
+        messages.map(({ mode, text, createdBy, creationSource }) => ({
+          mode,
+          text,
+          createdBy,
+          creationSource,
+        })),
+        ["queue", "steer"].map((mode) => ({
+          mode,
+          text,
+          createdBy: "agent",
+          creationSource: "mcp",
+        })),
       );
     }),
   );

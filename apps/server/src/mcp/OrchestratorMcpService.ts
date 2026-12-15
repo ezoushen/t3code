@@ -46,6 +46,8 @@ import {
   type OrchestratorMcpThreadReadInput,
   type OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadRun,
+  type OrchestratorMcpInstructionInput,
+  type OrchestratorMcpInstructionResult,
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
   type OrchestratorMcpThreadTimelineItem,
@@ -112,6 +114,7 @@ import {
   delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
+import { InstructionExecutionService } from "../orchestration-v2/InstructionExecutionService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -226,6 +229,14 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadReadInput,
   ) => Effect.Effect<OrchestratorMcpThreadReadResult, OrchestratorMcpFailure>;
+  readonly receiveInstruction: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpInstructionInput,
+  ) => Effect.Effect<
+    OrchestratorMcpInstructionResult,
+    OrchestratorMcpFailure,
+    InstructionExecutionService
+  >;
   readonly sendToThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
@@ -3745,6 +3756,40 @@ const make = Effect.gen(function* () {
         earlierPosition: timeline.hasEarlier || start > 0 ? (items[0]?.position ?? null) : null,
       } satisfies OrchestratorMcpThreadReadResult;
     }),
+    receiveInstruction: Effect.fn("OrchestratorMcpService.receiveInstruction")(
+      function* (caller, input) {
+        const { scope, parent } = yield* loadThreadCaller(caller, "t3_instruction_receive");
+        const run = ThreadManagementService.latestActiveRun(parent);
+        const thread = parent.thread;
+        if (
+          !run ||
+          run.rootNodeId === null ||
+          run.providerInstanceId !== scope.thread.providerInstanceId ||
+          (scope.runtimeModeCeiling !== undefined && scope.runtimeModeCeiling !== "full-access") ||
+          thread.archivedAt !== null ||
+          thread.deletedAt !== null ||
+          thread.linkOrigin !== undefined ||
+          thread.runtimeMode !== "full-access" ||
+          thread.interactionMode !== "default"
+        ) {
+          return yield* failure(
+            "parent_not_active",
+            "A live local full-access thread is required.",
+          );
+        }
+        const project = yield* requireProject(thread.projectId);
+        const receiver = yield* InstructionExecutionService;
+        return yield* receiver.receive(
+          {
+            environmentId: scope.environmentId,
+            projectId: thread.projectId,
+            threadId: scope.thread.threadId,
+            workspace: thread.worktreePath ?? project.workspaceRoot,
+          },
+          input.requestId,
+        );
+      },
+    ),
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);

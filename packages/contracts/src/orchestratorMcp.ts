@@ -550,6 +550,25 @@ export const OrchestratorMcpThreadReadResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadReadResult = typeof OrchestratorMcpThreadReadResult.Type;
 
+const InstructionHex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export const OrchestratorMcpInstructionInput = Schema.Struct({ requestId: InstructionHex });
+export type OrchestratorMcpInstructionInput = typeof OrchestratorMcpInstructionInput.Type;
+export const OrchestratorMcpInstructionResult = Schema.Struct({
+  requestId: InstructionHex,
+  status: Schema.Literals([
+    "uncertain",
+    "consumed",
+    "refused",
+    "executing",
+    "succeeded",
+    "failed",
+    "recovery_required",
+  ]),
+  digest: InstructionHex,
+  receiptId: Schema.optional(InstructionHex),
+});
+export type OrchestratorMcpInstructionResult = typeof OrchestratorMcpInstructionResult.Type;
+
 export const OrchestratorMcpThreadSendInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: ThreadId,

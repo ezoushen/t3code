@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  MessageId,
   OrchestratorMcpFailure,
   ProjectId,
   ProviderDriverKind,
@@ -24,6 +25,10 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import { InstructionExecutionService } from "../orchestration-v2/InstructionExecutionService.ts";
+import { InstructionToolkit } from "./toolkits/orchestrator/tools.ts";
+import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
+import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -187,5 +192,62 @@ it.layer(layerOrchestrator)("writesThreads against a mode raise", (it) => {
         ),
       ),
     ),
+  );
+});
+
+it.layer(layerOrchestrator)("local instruction access", (it) => {
+  it.effect("checks the caller's current mode even with a full-access credential ceiling", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:instruction-supervised");
+      yield* createSupervisedThread(threadId);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("start:supervised"),
+        threadId,
+        messageId: MessageId.make("message:supervised"),
+        text: "Review",
+        attachments: [],
+        modelSelection: { instanceId, model: "gpt-5" },
+        dispatchMode: { type: "start_immediately" },
+      });
+      const outcome = yield* McpServer.McpServer.pipe(
+        Effect.flatMap((server) =>
+          server.callTool({
+            name: "t3_instruction_receive",
+            arguments: { requestId: "a".repeat(64) },
+          }),
+        ),
+        Effect.flatMap(({ content }) =>
+          decodeOutcome(content.map((part) => (part.type === "text" ? part.text : "")).join("")),
+        ),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          ...supervisedClient,
+          client: undefined,
+          thread: { threadId, providerSessionId: "local", providerInstanceId: instanceId },
+          runtimeModeCeiling: "full-access",
+        }),
+        Effect.provideService(McpSchema.McpServerClient, mcpClient),
+        Effect.provide(
+          McpHttpServer.toolkitRegistration(
+            InstructionToolkit,
+            OrchestratorHandlers.layerInstruction,
+          ).pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({})),
+            Layer.provide(Layer.mock(InstructionExecutionService)({})),
+            Layer.provide(
+              ThreadManagement.layer.pipe(
+                Layer.provide(ServerSettings.layerTest()),
+                Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.deepEqual(outcome, { code: "capability_denied" });
+    }),
   );
 });

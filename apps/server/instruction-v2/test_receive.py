@@ -1,5 +1,8 @@
 """Run with the pinned zloop adapter's tests and scripts on the import path."""
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import multiprocessing
+import os
 from types import SimpleNamespace
 import unittest
 
@@ -8,6 +11,22 @@ from webauthn.helpers.exceptions import WebAuthnException
 
 import test_instruction_adapter as fixtures
 from receive import dispatch
+
+
+def crash_in_executor(ledger, target_lock, ready):
+    case = Receiver()
+    case.setUp()
+    case.doCleanups()  # Only the parent-owned ledger survives the simulated crash.
+    case.host.ledger = ledger
+    case.host.target_lock = target_lock
+
+    def execute(params):
+        ready.send('executing')
+        ready.recv()
+        os._exit(17)
+
+    case.host.execute = execute
+    dispatch(case.host, case.scope, case.rid)
 
 
 class Receiver(unittest.TestCase):
@@ -41,6 +60,31 @@ class Receiver(unittest.TestCase):
         self.host.channel = None
         self.assertEqual(dispatch(SimpleNamespace(**vars(self.host)), self.scope, self.rid), results[0])
         self.assertEqual(self.t.calls, ['consume', 'execute'])
+
+    def test_executor_exit_requires_recovery_without_replay(self):
+        ctx = multiprocessing.get_context('spawn')
+        parent, child = ctx.Pipe()
+        with parent, child:
+            process = ctx.Process(target=crash_in_executor, args=(self.t.db, self.host.target_lock, child))
+            process.start()
+            try:
+                self.assertTrue(parent.poll(10))
+                self.assertEqual(parent.recv(), 'executing')
+                with self.host.target_lock.open('a') as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(self.t.stages()[-1], 'executing')
+            finally:
+                parent.send('exit')
+                process.join(10)
+            self.assertEqual(process.exitcode, 17)
+
+        self.host.channel = None
+        for _ in range(2):
+            result = dispatch(self.host, self.scope, self.rid)
+            self.assertEqual(result['status'], 'recovery_required')
+            self.assertEqual(result['receiptId'], 'ef' * 32)
+        self.assertEqual(self.t.stages()[-2:], ['executing', 'recovery_required'])
+        self.assertEqual(self.t.calls, [])
 
     def test_disconnect(self):
         def disconnect(rid, op, body=None):

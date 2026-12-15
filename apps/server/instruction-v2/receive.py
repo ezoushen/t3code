@@ -4,8 +4,9 @@ import fcntl
 import json
 import re
 import sys
+import time
 
-from instruction_adapter import connect
+from instruction_adapter import connect, transition
 from instruction_receiver import receive
 from instruction_v2 import require
 
@@ -28,7 +29,13 @@ def dispatch(host, scope, rid):
                 if row is None:
                     return None
                 require(row[0] == host.audience, 'wrong audience')
-                result = dict(requestId=rid, digest=row[1], status=row[2])
+                stage = row[2]
+                # A live executor holds this target lock through completion or rollback.
+                if stage == 'executing':
+                    transition(db, rid, int(time.time()), stage, 'recovery_required',
+                               reason='abandoned_execution')
+                    stage = 'recovery_required'
+                result = dict(requestId=rid, digest=row[1], status=stage)
                 audit = db.execute(
                     "SELECT details FROM audit WHERE rid=? AND event IN ('consumed','executing') "
                     "ORDER BY rowid LIMIT 1", (rid,)

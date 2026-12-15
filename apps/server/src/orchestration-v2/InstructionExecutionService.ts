@@ -9,6 +9,8 @@ import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
@@ -44,6 +46,7 @@ export const enabled = Config.Boolean("T3CODE_INSTRUCTION_RECEIVER").pipe(
 const root = "/etc/t3code/instruction-v2";
 const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const admission = yield* Semaphore.make(1);
   return InstructionExecutionService.of({
     receive: Effect.fn("InstructionExecutionService.receive")(function* (scope, requestId) {
       const command = ChildProcess.make(
@@ -61,7 +64,7 @@ const make = Effect.gen(function* () {
         { cwd: root, env: {}, extendEnv: false, stdin: "ignore", stderr: "ignore" },
       );
       // A transport disconnect must not kill a receiver halfway through a rollback.
-      const [stdout, code] = yield* spawner.spawn(command).pipe(
+      const completed = yield* spawner.spawn(command).pipe(
         Effect.flatMap((child) =>
           Effect.all([child.stdout.pipe(Stream.decodeText(), Stream.mkString), child.exitCode], {
             concurrency: "unbounded",
@@ -69,8 +72,11 @@ const make = Effect.gen(function* () {
         ),
         Effect.scoped,
         Effect.uninterruptible,
+        admission.withPermitsIfAvailable(1),
         Effect.mapError(unavailable),
       );
+      if (Option.isNone(completed)) return yield* unavailable();
+      const [stdout, code] = completed.value;
       if (code !== 0) return yield* unavailable();
       const result = yield* decode(stdout).pipe(Effect.mapError(unavailable));
       if (result.requestId !== requestId) return yield* unavailable();
